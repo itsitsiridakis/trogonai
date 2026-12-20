@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod guests;
+pub mod subscriptions;
 
 use std::net::TcpListener;
 use std::process::Stdio;
@@ -11,7 +12,7 @@ use durable_nats_sdk::connect_network::ConnectNetwork;
 use durable_nats_sdk::network::{NatsNetwork, Network, Transport};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
-use trogon_nats::test_support::StartTied;
+use trogon_nats::test_support::{published_port, start_tied};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -33,7 +34,7 @@ pub struct LiveServer {
     _server: tokio::process::Child,
 }
 
-fn server_binary() -> std::path::PathBuf {
+pub fn server_binary() -> std::path::PathBuf {
     match std::env::var_os("DURABLE_NATS_BIN") {
         Some(path) => path.into(),
         None => {
@@ -60,7 +61,10 @@ async fn wait_for_http(addr: &str) {
 
 impl LiveServer {
     pub async fn start() -> Self {
-        let binary = server_binary();
+        Self::start_with_binary(server_binary()).await
+    }
+
+    pub async fn start_with_binary(binary: std::path::PathBuf) -> Self {
         assert!(
             binary.exists(),
             "durable-nats binary not found at {binary:?}; run `cargo build` in durable-execution or set DURABLE_NATS_BIN"
@@ -76,21 +80,19 @@ impl LiveServer {
                 .expect("DURABLE_WASM_LIVE_MONITOR_URL is required with an external broker");
             (None, nats_url, monitor_url)
         } else {
-            let nats = GenericImage::new("nats", "2.14.6")
-                .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
-                .with_exposed_port(4222.tcp())
-                .with_exposed_port(8222.tcp())
-                .with_cmd(vec!["--jetstream", "-m", "8222"])
-                .with_startup_timeout(READY_TIMEOUT)
-                .start_tied()
-                .await
-                .expect("start NATS container");
-            let nats_port = nats.get_host_port_ipv4(4222).await.expect("NATS port");
+            let nats = start_tied(|| {
+                GenericImage::new("nats", "2.14.6")
+                    .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+                    .with_exposed_port(4222.tcp())
+                    .with_exposed_port(8222.tcp())
+                    .with_cmd(vec!["--jetstream", "-m", "8222"])
+                    .with_startup_timeout(READY_TIMEOUT)
+            })
+            .await
+            .expect("start NATS container");
+            let nats_port = published_port(&nats, 4222).await;
             let nats_url = format!("nats://127.0.0.1:{nats_port}");
-            let monitor_port = nats
-                .get_host_port_ipv4(8222)
-                .await
-                .expect("NATS monitor port");
+            let monitor_port = published_port(&nats, 8222).await;
             let monitor_url = format!("http://127.0.0.1:{monitor_port}");
             (Some(nats), nats_url, monitor_url)
         };
@@ -135,24 +137,20 @@ impl LiveServer {
         std::fs::read(file).unwrap()
     }
 
-    pub async fn wait_for_workers(&self, group: &str, count: usize) {
-        let subject = format!("workers.{group}");
-        let url = format!("{}/subsz?subs=1&test={subject}", self.monitor_url);
-        let deadline = Instant::now() + READY_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Ok(response) = reqwest::get(&url).await {
-                if let Ok(body) = response.json::<serde_json::Value>().await {
-                    let subscribed = body["subscriptions_list"]
-                        .as_array()
-                        .map_or(0, |subs| subs.len());
-                    if subscribed >= count {
-                        return;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        panic!("fewer than {count} workers subscribed to {subject} within {READY_TIMEOUT:?}");
+    pub async fn wait_for_workers(&self, group: &str, ids: &[u64]) {
+        subscriptions::wait(&self.monitor_url, group, ids, READY_TIMEOUT)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    pub async fn wait_for_worker_tasks<'a>(
+        &self,
+        group: &str,
+        workers: impl IntoIterator<Item = (&'a str, u64, &'a mut subscriptions::WorkerTask)>,
+    ) {
+        subscriptions::wait_for_tasks(&self.monitor_url, group, workers, READY_TIMEOUT)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
     }
 
     pub async fn transport(&self, path: Path, origin: &str) -> Arc<Transport> {

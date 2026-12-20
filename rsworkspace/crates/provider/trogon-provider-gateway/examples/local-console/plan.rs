@@ -1,13 +1,8 @@
 //! One backend runtime per durable ChatGPT connection. The slot lock serializes
 //! activation, service calls, revocation and changes to the browser binding.
 use super::*;
-use host::conflict;
-
-#[derive(Default)]
-pub struct Plan {
-    runtime: Slot,
-    ledger: Option<(String, ledger::Ledger)>,
-}
+use std::time::UNIX_EPOCH;
+use uuid::Uuid;
 
 impl Plan {
     pub fn enrolled(&mut self, connection: Connection) {
@@ -67,7 +62,7 @@ impl Plan {
     ) -> Reply {
         if let Some((link, saved)) = read(storage, index).await.map_err(|_| constants::DOWN)? {
             if saved.until <= now().map_err(|_| constants::DOWN)? {
-                let request = owner::Request::issue(&mut view.approval, link.revision);
+                let request = approval::Request::issue(&mut view.approval, link.revision);
                 return Ok(Json(wire::State {
                     state: "locked",
                     request_id: Some(request),
@@ -79,7 +74,7 @@ impl Plan {
                 view.approval = None;
                 saved.registration(host).await.map_err(|_| constants::DOWN)?;
                 if saved
-                    .legacy_revision(host, storage)
+                    .removal(host, storage)
                     .await
                     .map_err(|_| constants::DOWN)?
                     .is_some()
@@ -163,11 +158,7 @@ impl Plan {
             return Ok(conflict("reconnect"));
         }
         saved.registration(host).await.map_err(|_| constants::DOWN)?;
-        let legacy = saved
-            .legacy_revision(host, storage)
-            .await
-            .map_err(|_| constants::DOWN)?
-            .is_some();
+        let removal = saved.removal(host, storage).await.map_err(|_| constants::DOWN)?;
         match op {
             "ledger" => {
                 form.only(&["slot", "connectionId", "cursor"])?;
@@ -179,35 +170,27 @@ impl Plan {
                     ));
                 }
                 let (_, ledger) = self.ledger.as_ref().ok_or(constants::DOWN)?;
-                return tokio::time::timeout(
-                    Duration::from_secs(10),
-                    Box::pin(async {
-                        if legacy {
-                            ledger.legacy(&saved.id, form.get("cursor")).await
-                        } else {
-                            ledger.read(&saved.id, form.get("cursor")).await
-                        }
-                    }),
-                )
-                .await
-                .map_err(|_| constants::DOWN)?;
+                let legacy = removal.is_some_and(|removal| removal.legacy);
+                return ledger.view(legacy, &saved.id, form.get("cursor")).await;
             }
             "models" | "disconnect" => form.only(&["slot", "connectionId"])?,
             "test" => form.only(&["slot", "connectionId", "model", "prompt"])?,
             _ => return Err(constants::BAD),
         }
-        if legacy {
+        let deadline = saved.until;
+        if removal.is_some() {
             if op != "disconnect" {
                 return Ok(conflict("reconnect"));
             }
-            Box::pin(saved.remove_legacy(host, storage, link))
-                .await
-                .map_err(|_| constants::DOWN)?;
-            self.ledger = None;
-            return Ok(Code::NO_CONTENT.into_response());
+            // An attempt that failed before it closed the executor still holds it, and finishes below.
+            if self.runtime.active.is_none() {
+                saved.remove(host, storage, link).await?;
+                self.ledger = None;
+                return Ok(Code::NO_CONTENT.into_response());
+            }
+        } else {
+            self.ensure(host, link, saved).await?;
         }
-        let deadline = saved.until;
-        self.ensure(host, link, saved).await?;
         if deadline <= now().map_err(|_| constants::DOWN)? {
             return Ok(conflict("reconnect"));
         }
@@ -220,7 +203,7 @@ impl Plan {
         index: usize,
         caller: &identity::Caller,
         id: &str,
-        request: service::Operation,
+        request: Operation,
     ) -> Reply {
         let storage = host.storage.as_ref().ok_or(constants::DOWN)?;
         let (link, saved) = read(storage, index)
@@ -244,18 +227,16 @@ impl Plan {
             return Err(code);
         }
         // A duplicate must not start a new executor, even after a cold restart.
-        if let service::Operation::Responses { key, .. } = &request {
-            service::claim(storage, caller, id, *key).await?;
+        if let Operation::Responses { key, .. } = &request {
+            claim(storage, caller, id, *key).await?;
         }
         self.ensure(host, link, saved).await?;
         caller.require_live()?;
         let c = self.runtime.active.as_ref().ok_or(constants::DOWN)?;
-        let inference = matches!(request, service::Operation::Responses { .. });
+        let inference = matches!(request, Operation::Responses { .. });
         let result = match request {
-            service::Operation::Models => c.service.models().await,
-            service::Operation::Responses { model, body, key } => {
-                Box::pin(c.service.native_responses(&model, body, key)).await
-            }
+            Operation::Models => c.service.models().await,
+            Operation::Responses { model, body, key } => Box::pin(c.service.native_responses(&model, body, key)).await,
         };
         self.runtime.forward(result, inference).await
     }
@@ -269,4 +250,19 @@ impl Plan {
         saved.registration(host).await.map_err(|_| constants::DOWN)?;
         Ok((saved.id, saved.deployment))
     }
+}
+
+// Claim once across executor rotations and container restarts. Never store
+// prompts or responses, including when delivery is uncertain.
+async fn claim(storage: &Storage, caller: &identity::Caller, connection: &str, key: Uuid) -> Result<(), Code> {
+    let name = format!("agent.{}.{}.{}", caller.agent(), connection, key);
+    storage
+        .claims
+        .create(name, bytes::Bytes::from_static(b"claimed"))
+        .await
+        .map(|_| ())
+        .map_err(|e| match e.kind() {
+            jetstream::kv::CreateErrorKind::AlreadyExists => Code::CONFLICT,
+            _ => constants::DOWN,
+        })
 }

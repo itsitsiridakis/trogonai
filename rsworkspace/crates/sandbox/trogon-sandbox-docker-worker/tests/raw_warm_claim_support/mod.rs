@@ -1,7 +1,8 @@
-use crate::targeted_process_support::{fresh_id, kill_then_remove};
+use crate::targeted_process_support::fresh_id;
 use std::collections::HashMap;
 use std::io::Read;
 use std::time::Duration;
+use trogon_nats::test_support::kill_then_remove;
 
 use anyhow::{Context, ensure};
 use bollard::Docker;
@@ -36,8 +37,9 @@ impl KnownNative {
                     image: Some(image.into()),
                     entrypoint: Some(vec!["node".into()]),
                     cmd: Some(vec![
+                        "--input-type=module".into(),
                         "-e".into(),
-                        format!("require('fs').writeFileSync('{OWN_MARKER}','{marker}');setInterval(()=>{{}},1000)"),
+                        format!("import fs from 'node:fs';fs.writeFileSync('{OWN_MARKER}','{marker}');setInterval(()=>{{}},1000)"),
                     ]),
                     labels: Some(HashMap::from([
                         (OWNER.into(), owner.into()),
