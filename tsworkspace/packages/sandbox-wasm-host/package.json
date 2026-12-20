@@ -16,9 +16,13 @@
     }
   },
   "scripts": {
+    "lint": "oxlint .",
     "test": "node --test tests/*.test.js"
   },
   "devDependencies": {
     "ws": "8.23.0"
+  },
+  "engines": {
+    "node": ">=26.15.1"
   }
 }

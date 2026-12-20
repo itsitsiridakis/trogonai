@@ -245,17 +245,34 @@ impl WasmWorker {
     }
 
     pub fn registry(&self, function: &str) -> Registry {
+        self.registry_with_options(function, RegistrationOptions::new())
+    }
+
+    /// Load only the latest completed checkpoint and the journal tail.
+    /// The guest must call restore-checkpoint before any other workflow import.
+    pub fn checkpoint_registry(&self, function: &str) -> Registry {
+        self.registry_with_options(
+            function,
+            RegistrationOptions::new().application_checkpoints(),
+        )
+    }
+
+    fn registry_with_options(&self, function: &str, options: RegistrationOptions) -> Registry {
         let mut registry = Registry::new();
         self.register_effects(&mut registry);
         let worker = self.clone();
-        registry.register(function, move |ctx, args| {
-            let worker = worker.clone();
-            async move {
-                let execution = worker.execute(ctx, args).await?;
-                let value = codec::encode(&execution.output)?;
-                Ok(execution.tail.headers()?.apply(value))
-            }
-        });
+        registry.register_with_options(
+            function,
+            move |ctx, args| {
+                let worker = worker.clone();
+                async move {
+                    let execution = worker.execute(ctx, args).await?;
+                    let value = codec::encode(&execution.output)?;
+                    Ok(execution.tail.headers()?.apply(value))
+                }
+            },
+            options,
+        );
         registry
     }
 
@@ -991,7 +1008,31 @@ async fn http_effect(state: &mut HostState, request: &HttpRequest) -> Result<Htt
         }
         .into());
     }
-    let args = vec![codec::encode(request)?];
+    // The SDK hashes the encoded bytes. Cargo feature unification can turn
+    // on serde_json/preserve_order, so choose the wire order explicitly.
+    let mut sorted = serde_json::to_value(request)?;
+    sorted.sort_all_objects();
+    let mut args = vec![codec::encode(&sorted)?];
+    if let Some(stored) = state.ctx.peek_next().await.stored {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use durable_nats_sdk::durable::ArgsDigest;
+        // Legacy preserve_order builds serialized method, url, body. Derive
+        // those bytes from the current request, never from stored input.
+        if let Some(digest) = ArgsDigest::stored(&stored) {
+            if !state.ctx.matches_args_digest(&digest, &args)? {
+                let legacy = Value {
+                    headers: None,
+                    data: Some(STANDARD.encode(serde_json::to_vec(request)?)),
+                };
+                if state
+                    .ctx
+                    .matches_args_digest(&digest, std::slice::from_ref(&legacy))?
+                {
+                    args[0] = legacy;
+                }
+            }
+        }
+    }
     let (_, outcome) = coarse(
         state,
         ChildIdentity::Function(HTTP_FUNCTION.to_owned()),

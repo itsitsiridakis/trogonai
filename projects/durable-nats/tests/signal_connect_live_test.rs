@@ -11,7 +11,7 @@ use testcontainers::{
     GenericImage, ImageExt,
 };
 use tokio::sync::{oneshot, watch};
-use trogon_nats::test_support::StartTied;
+use trogon_nats::test_support::{published_port, start_tied};
 
 fn json_u64(value: &Value) -> u64 {
     if let Some(number) = value.as_u64() {
@@ -35,13 +35,14 @@ async fn post(client: &reqwest::Client, base: &str, method: &str, body: Value) -
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Docker"]
 async fn signal_service_round_trip_over_connect() -> anyhow::Result<()> {
-    let container = GenericImage::new("nats", "2.14.6")
-        .with_exposed_port(4222.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
-        .with_cmd(["-js"])
-        .start_tied()
-        .await?;
-    let port = container.get_host_port_ipv4(4222).await?;
+    let container = start_tied(|| {
+        GenericImage::new("nats", "2.14.6")
+            .with_exposed_port(4222.tcp())
+            .with_wait_for(WaitFor::message_on_stderr("Server is ready"))
+            .with_cmd(["-js"])
+    })
+    .await?;
+    let port = published_port(&container, 4222).await;
     let nats_url = format!("nats://127.0.0.1:{port}");
     let nc = async_nats::connect(&nats_url).await?;
     let js = async_nats::jetstream::new(nc.clone());
@@ -206,6 +207,16 @@ async fn signal_service_round_trip_over_connect() -> anyhow::Result<()> {
     )
     .await;
     assert_eq!(status, 409, "{bind_conflict}");
+    assert_eq!(
+        bind_conflict["details"][0]["type"],
+        "durable_nats.v1.SignalErrorDetail"
+    );
+    assert_eq!(bind_conflict["details"][0]["debug"]["code"], "conflict");
+    assert_eq!(
+        json_u64(&bind_conflict["details"][0]["debug"]["activeGeneration"]),
+        1
+    );
+    assert!(bind_conflict["details"][0]["value"].is_string());
 
     let (status, bind_newer) = post(
         &client,
@@ -274,6 +285,12 @@ async fn signal_service_round_trip_over_connect() -> anyhow::Result<()> {
     )
     .await;
     assert_eq!(status, 409, "{conflict}");
+    assert_eq!(conflict["details"][0]["debug"]["code"], "conflict");
+    assert_eq!(
+        json_u64(&conflict["details"][0]["debug"]["receipt"]["sequence"]),
+        1
+    );
+    assert!(conflict["details"][0]["value"].is_string());
 
     let _ = shutdown_tx.send(false);
     let _ = tokio::time::timeout(Duration::from_secs(5), nats_task).await;

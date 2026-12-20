@@ -165,7 +165,21 @@ impl BrokerCore {
                     req.ttl_seconds,
                     req.spec.no_ttl(),
                 ));
-            crate::worker_registry::drop_known_unfit(self.worker_registry.as_ref(), &mut provider_pref, &fit).await;
+            crate::worker_registry::drop_known_unfit(
+                self.worker_registry.as_ref(),
+                &mut provider_pref,
+                &fit,
+                dispatch_req.spec.image(),
+            )
+            .await;
+        } else {
+            crate::worker_registry::try_unlikely_last(
+                self.worker_registry.as_ref(),
+                &mut provider_pref,
+                required,
+                dispatch_req.spec.image(),
+            )
+            .await;
         }
         let preferred_provider = provider_pref.first().copied().unwrap_or(preferred_provider);
         let snapshot_digest = tag_resolved_digest

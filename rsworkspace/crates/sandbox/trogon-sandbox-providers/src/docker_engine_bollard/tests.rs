@@ -1,11 +1,15 @@
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use bollard::models::{PortBinding, PortMap};
+use bytes::Bytes;
+use futures::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
+use trogon_sandbox_contract::{GuestArchitecture, GuestRuntime};
 
-use super::{BollardEngine, TestLifeline, container_cpus, host_cpus, non_empty};
-use crate::{ContainerHardening, ContainerRunSpec, DockerEngine, DockerError};
+use super::{BollardEngine, TestLifeline, collect_stream, container_cpus, host_cpus, non_empty};
+use crate::{ContainerHardening, ContainerRunSpec, DockerEngine, DockerError, LifelineTie};
 
 fn spec() -> ContainerRunSpec {
     ContainerRunSpec {
@@ -168,8 +172,44 @@ fn port_endpoints_skip_unbound_ports() {
     assert_eq!(endpoints.get(&80).map(String::as_str), Some("127.0.0.1:32768"));
 }
 
+/// Reads a request up to the end of its headers.
+async fn read_request_head(stream: &mut UnixStream) -> std::io::Result<()> {
+    let mut request = Vec::new();
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let mut chunk = [0; 1024];
+        let count = stream.read(&mut chunk).await?;
+        if count == 0 {
+            break;
+        }
+        request.extend_from_slice(chunk.get(..count).unwrap_or_default());
+    }
+    Ok(())
+}
+
+/// A complete reply with `status` and `body`, after which the daemon closes the connection.
+fn whole_reply(status: &str, body: &serde_json::Value) -> String {
+    let body = body.to_string();
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 /// Runs `call` against a daemon that answers its one request with `status` and a JSON body carrying `message`.
 async fn answered_with<T, F, Fut>(status: &str, message: &str, call: F) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnOnce(BollardEngine) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    answered_with_body(status, serde_json::json!({ "message": message }), call).await
+}
+
+/// Runs `call` against a daemon that answers its one request with `status` and `body`.
+async fn answered_with_body<T, F, Fut>(
+    status: &str,
+    body: serde_json::Value,
+    call: F,
+) -> Result<T, Box<dyn std::error::Error>>
 where
     F: FnOnce(BollardEngine) -> Fut,
     Fut: std::future::Future<Output = T>,
@@ -178,28 +218,35 @@ where
     let socket = dir.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
     let engine = BollardEngine::connect_unix(socket)?;
-    let body = serde_json::json!({ "message": message }).to_string();
-    let reply = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
+    let reply = whole_reply(status, &body);
     let daemon = async {
         let (mut stream, _) = listener.accept().await?;
-        let mut request = Vec::new();
-        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-            let mut chunk = [0; 1024];
-            let count = stream.read(&mut chunk).await?;
-            if count == 0 {
-                break;
-            }
-            request.extend_from_slice(&chunk[..count]);
-        }
+        read_request_head(&mut stream).await?;
         stream.write_all(reply.as_bytes()).await?;
         stream.shutdown().await
     };
     let (answer, served) = tokio::join!(call(engine), daemon);
     served?;
     Ok(answer)
+}
+
+#[tokio::test]
+async fn the_guest_is_the_daemon_platform_in_docker_and_podman_spelling() -> Result<(), Box<dyn std::error::Error>> {
+    let arm64 = Some(GuestRuntime::native_linux(GuestArchitecture::Arm64));
+    let amd64 = Some(GuestRuntime::native_linux(GuestArchitecture::Amd64));
+    for (info, expected) in [
+        (serde_json::json!({"OSType": "linux", "Architecture": "aarch64"}), arm64),
+        (serde_json::json!({"OSType": "linux", "Architecture": "arm64"}), arm64),
+        (serde_json::json!({"OSType": "linux", "Architecture": "x86_64"}), amd64),
+        (serde_json::json!({"OSType": "linux", "Architecture": "amd64"}), amd64),
+        (serde_json::json!({"OSType": "linux", "Architecture": "riscv64"}), None),
+        (serde_json::json!({"OSType": "windows", "Architecture": "x86_64"}), None),
+        (serde_json::json!({}), None),
+    ] {
+        let guest = answered_with_body("200 OK", info.clone(), |engine| async move { engine.guest().await }).await??;
+        assert_eq!(guest, expected, "{info}");
+    }
+    Ok(())
 }
 
 /// Kills a container through a daemon that answers the request with `status`.
@@ -286,7 +333,7 @@ fn a_tied_container_joins_the_pid_namespace_of_its_lifeline() {
         config.host_config.as_ref().and_then(|host| host.pid_mode.as_deref()),
         None
     );
-    lifeline(true).tie(&mut config, true);
+    lifeline(LifelineTie::SharedPidNamespace).tie(&mut config, LifelineTie::SharedPidNamespace);
     let host = config.host_config.clone().unwrap_or_default();
     assert_eq!(host.pid_mode.as_deref(), Some("container:lifeline-1"));
     assert_eq!(host.auto_remove, Some(true));
@@ -297,9 +344,12 @@ fn a_tied_container_joins_the_pid_namespace_of_its_lifeline() {
 /// only the label, so the next test process removes it once the lifeline ends.
 #[test]
 fn a_container_that_cannot_share_the_namespace_carries_only_the_lifeline_label() {
-    for (engine_shares, container_shares) in [(true, false), (false, true)] {
+    for (engine, container) in [
+        (LifelineTie::SharedPidNamespace, LifelineTie::LabelOnly),
+        (LifelineTie::LabelOnly, LifelineTie::SharedPidNamespace),
+    ] {
         let mut config = BollardEngine::container_config(&spec(), true);
-        lifeline(engine_shares).tie(&mut config, container_shares);
+        lifeline(engine).tie(&mut config, container);
         assert_eq!(
             config.host_config.as_ref().and_then(|host| host.pid_mode.as_deref()),
             None
@@ -308,16 +358,11 @@ fn a_container_that_cannot_share_the_namespace_carries_only_the_lifeline_label()
     }
 }
 
-fn lifeline(share_pid_namespace: bool) -> TestLifeline {
+fn lifeline(tie: LifelineTie) -> TestLifeline {
     TestLifeline {
         container: "lifeline-1".to_owned(),
-        share_pid_namespace,
+        tie,
     }
-}
-
-#[test]
-fn the_lifeline_label_is_the_one_the_test_lifeline_reclaims() {
-    assert_eq!(crate::TEST_LIFELINE_LABEL, trogon_nats::test_support::LIFELINE_LABEL);
 }
 
 fn assert_lifeline_label(config: &bollard::models::ContainerCreateBody) {
@@ -325,8 +370,190 @@ fn assert_lifeline_label(config: &bollard::models::ContainerCreateBody) {
         config
             .labels
             .as_ref()
-            .and_then(|labels| labels.get(crate::TEST_LIFELINE_LABEL))
+            .and_then(|labels| labels.get(trogon_std::docker::TEST_LIFELINE_LABEL))
             .map(String::as_str),
         Some("lifeline-1")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_stalls_mid_body_fails_naming_the_call() {
+    let first = futures::stream::iter([Ok(Bytes::from_static(b"head"))]);
+    let stalled = first.chain(futures::stream::pending());
+    let idle = Duration::from_secs(120);
+
+    let result = tokio::time::timeout(idle * 2, collect_stream(stalled, "export_container stream", idle)).await;
+
+    assert!(
+        matches!(result, Ok(Err(DockerError::StreamStalled { operation: "export_container stream", idle: waited })) if waited == idle),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_collects_every_chunk_until_it_ends() {
+    let chunks = futures::stream::iter([Ok(Bytes::from_static(b"a")), Ok(Bytes::from_static(b"b"))]);
+
+    let result = collect_stream(chunks, "export_container stream", Duration::from_secs(1)).await;
+
+    assert_eq!(result.ok(), Some(b"ab".to_vec()));
+}
+
+/// Runs `call` against a daemon that sends each reply in turn, one per connection, and then nothing more, holding
+/// the last connection open. The engine's idle deadline is one second.
+async fn stalled_after<T, F, Fut>(replies: Vec<String>, call: F) -> Result<T, Box<dyn std::error::Error>>
+where
+    F: FnOnce(BollardEngine) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("docker.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let mut engine = BollardEngine::connect_unix(socket)?;
+    engine.client.set_timeout(Duration::from_secs(1));
+    let daemon = tokio::spawn(async move {
+        let mut open = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().await?;
+            read_request_head(&mut stream).await?;
+            stream.write_all(reply.as_bytes()).await?;
+            open.push(stream);
+        }
+        std::future::pending::<std::io::Result<()>>().await
+    });
+    let result = tokio::time::timeout(Duration::from_secs(20), call(engine)).await;
+    daemon.abort();
+    Ok(result?)
+}
+
+/// A `200` whose chunked body sends one progress line and never ends.
+fn one_progress_line() -> String {
+    let line = "{\"status\":\"working\"}\n";
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{line}\r\n",
+        line.len()
+    )
+}
+
+#[tokio::test]
+async fn a_pull_that_stalls_mid_body_fails_naming_the_pull() -> Result<(), Box<dyn std::error::Error>> {
+    let missing = whole_reply("404 Not Found", &serde_json::json!({}));
+    let result = stalled_after(vec![missing, one_progress_line()], |engine| async move {
+        engine.ensure_image("img:1").await
+    })
+    .await?;
+
+    assert!(
+        matches!(
+            result,
+            Err(DockerError::StreamStalled {
+                operation: "create_image pull",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_import_that_stalls_mid_body_fails_naming_the_import() -> Result<(), Box<dyn std::error::Error>> {
+    let result = stalled_after(vec![one_progress_line()], |engine| async move {
+        engine.import_rootfs(b"tar", "repo", "tag").await
+    })
+    .await?;
+
+    assert!(
+        matches!(
+            result,
+            Err(DockerError::StreamStalled {
+                operation: "create_image import stream",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reply_that_stalls_mid_body_fails_naming_the_call() -> Result<(), Box<dyn std::error::Error>> {
+    let half_a_reply =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n{\r\n";
+    let result = stalled_after(vec![half_a_reply.to_string()], |engine| async move {
+        engine.experimental_enabled().await
+    })
+    .await?;
+
+    assert!(
+        matches!(
+            &result,
+            Err(DockerError::Api { operation: "info", source: bollard::errors::Error::IOError { err } })
+                if matches!(
+                    err.get_ref().and_then(|cause| cause.downcast_ref()),
+                    Some(DockerError::StreamStalled { operation: "info", .. })
+                )
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+fn conflict(message: &str) -> String {
+    whole_reply("409 Conflict", &serde_json::json!({ "message": message }))
+}
+
+#[tokio::test]
+async fn a_remove_waits_out_the_daemons_own_removal() -> Result<(), Box<dyn std::error::Error>> {
+    let in_progress = conflict("removal of container c1 is already in progress");
+    let gone = whole_reply("404 Not Found", &serde_json::json!({}));
+
+    stalled_after(vec![in_progress.clone(), in_progress, gone], |engine| async move {
+        engine.remove("c1").await
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removal_that_never_ends_fails_the_remove() -> Result<(), Box<dyn std::error::Error>> {
+    let in_progress = conflict("removal of container c1 is already in progress");
+
+    let result = stalled_after(
+        vec![in_progress; 100],
+        |engine| async move { engine.remove("c1").await },
+    )
+    .await?;
+
+    assert!(
+        matches!(
+            &result,
+            Err(DockerError::Api {
+                operation: "remove_container",
+                source: bollard::errors::Error::DockerResponseServerError { status_code: 409, .. },
+            })
+        ),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_conflict_fails_the_remove_at_once() -> Result<(), Box<dyn std::error::Error>> {
+    let result = stalled_after(vec![conflict("container is in use")], |engine| async move {
+        engine.remove("c1").await
+    })
+    .await?;
+
+    assert!(
+        matches!(
+            &result,
+            Err(DockerError::Api {
+                source: bollard::errors::Error::DockerResponseServerError { status_code: 409, .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    Ok(())
 }

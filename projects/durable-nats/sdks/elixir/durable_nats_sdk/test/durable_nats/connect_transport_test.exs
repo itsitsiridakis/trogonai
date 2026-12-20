@@ -31,6 +31,16 @@ defmodule DurableNats.ConnectTransportTest do
       assert ConnectTransport.endpoint("schedule.delete") == {"ScheduleService", "Delete"}
     end
 
+    test "object kinds map to the ObjectService RPCs" do
+      assert ConnectTransport.endpoint("object.invoke") == {"ObjectService", "InvokeObject"}
+      assert ConnectTransport.endpoint("object.get") == {"ObjectService", "GetObject"}
+      assert ConnectTransport.endpoint("object.commit") == {"ObjectService", "CommitObject"}
+      assert ConnectTransport.endpoint("object.turn") == {"ObjectService", "TurnObject"}
+
+      assert ConnectTransport.endpoint("object.turn.commit") ==
+               {"ObjectService", "CommitObjectTurn"}
+    end
+
     test "unknown kind returns nil" do
       assert ConnectTransport.endpoint("debug.ping") == nil
       assert ConnectTransport.endpoint("unknown") == nil
@@ -141,6 +151,30 @@ defmodule DurableNats.ConnectTransportTest do
         })
 
       assert resp.head.status == 409
+    end
+
+    test "keeps a structured reason for a task version-mismatch refusal" do
+      resp =
+        ConnectTransport.reconstruct_response("task.acquire", "c1", 409, %{
+          "code" => "already_exists",
+          "message" =>
+            "task.acquire failed: version_mismatch: worker does not serve the recorded function version"
+        })
+
+      assert resp.head.status == 409
+      assert resp.data["code"] == "version_mismatch"
+      assert resp.data["reason"] == "version_mismatch"
+    end
+
+    test "leaves a task conflict without an engine code as the message" do
+      resp =
+        ConnectTransport.reconstruct_response("task.acquire", "c1", 409, %{
+          "code" => "already_exists",
+          "message" => "conflict"
+        })
+
+      assert resp.head.status == 409
+      assert resp.data == "conflict"
     end
 
     test "maps failed_precondition to 422" do
