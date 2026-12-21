@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::Duration;
 
+use durable_nats_tracing::{client, inject, operation};
 use futures::Stream;
 use serde_json::Value as Json;
 use tokio::sync::Mutex;
@@ -132,21 +133,13 @@ impl ConnectNetwork {
         }
         Ok(guard)
     }
-}
 
-#[async_trait::async_trait]
-impl Network for ConnectNetwork {
-    async fn send(&self, request_json: String) -> Result<String> {
-        let req_val: Json = serde_json::from_str(&request_json)?;
-        let kind = req_val["kind"].as_str().unwrap_or("").to_owned();
-
-        if kind.starts_with("debug.") || map_kind_to_endpoint(&kind).is_none() {
-            // Clone out of the lock so a long request never makes
-            // `connection_state` report a contended lock as disconnected.
-            let nats = self.nats().await?.as_ref().unwrap().clone();
-            return nats.send(request_json).await;
-        }
-
+    async fn request(
+        &self,
+        req_val: Json,
+        kind: String,
+        (service, method): (&str, &str),
+    ) -> Result<String> {
         let corr_id = req_val["head"]["corrId"].as_str().unwrap_or("").to_owned();
         let origin = req_val["head"]["workflow:origin"]
             .as_str()
@@ -154,7 +147,6 @@ impl Network for ConnectNetwork {
             .to_owned();
         let data = req_val["data"].clone();
 
-        let (service, method) = map_kind_to_endpoint(&kind).unwrap();
         let url = format!("{}/durable_nats.v1.{}/{}", self.http_url, service, method);
 
         let body = build_http_body_safe(&kind, &origin, data)?;
@@ -174,18 +166,24 @@ impl Network for ConnectNetwork {
 
         let timeout = self.request_timeout;
         let (http_status, resp_body) = tokio::time::timeout(timeout, async {
-            let http_resp = self
+            let mut headers = reqwest::header::HeaderMap::new();
+            inject(|name, value| {
+                if let Ok(value) = reqwest::header::HeaderValue::from_str(value) {
+                    headers.insert(name, value);
+                }
+            });
+            let request = self
                 .http_client
                 .post(&url)
                 .header("Content-Type", "application/json")
-                .body(body_text)
-                .send()
+                .headers(headers)
+                .body(body_text);
+            let http_resp = operation("send HTTP request", request.send())
                 .await
                 .map_err(|e| ClientError::NetworkError(anyhow::anyhow!("HTTP send: {e}")))?;
 
             let http_status = http_resp.status().as_u16() as i32;
-            let body = http_resp
-                .bytes()
+            let body = operation("read HTTP response", http_resp.bytes())
                 .await
                 .map_err(|e| ClientError::NetworkError(anyhow::anyhow!("HTTP decode: {e}")))?;
             let resp_body: Json = if kind == crate::engine::ENGINE_INFO_KIND {
@@ -244,6 +242,27 @@ impl Network for ConnectNetwork {
 
         let envelope = reconstruct_response(&kind, &corr_id, http_status, resp_body);
         Ok(serde_json::to_string(&envelope)?)
+    }
+}
+
+#[async_trait::async_trait]
+impl Network for ConnectNetwork {
+    async fn send(&self, request_json: String) -> Result<String> {
+        let req_val: Json = serde_json::from_str(&request_json)?;
+        let kind = req_val["kind"].as_str().unwrap_or("").to_owned();
+
+        let Some(endpoint) = map_kind_to_endpoint(&kind) else {
+            // Clone out of the lock so a long request never makes
+            // `connection_state` report a contended lock as disconnected.
+            let nats = self.nats().await?.as_ref().unwrap().clone();
+            return nats.send(request_json).await;
+        };
+        client(
+            "send request",
+            "connect",
+            self.request(req_val, kind, endpoint),
+        )
+        .await
     }
 
     async fn subscribe(
@@ -345,10 +364,13 @@ pub fn build_http_body(kind: &str, origin: &str, data: Json) -> Json {
         "engine.info" => serde_json::json!({
             "origin": origin,
         }),
-        "promise.get" => serde_json::json!({
-            "origin": origin,
-            "id": data["id"],
-        }),
+        "promise.get" => {
+            let mut body = serde_json::json!({ "origin": origin, "id": data["id"] });
+            if let Some(limit) = data.get("journalLimit").filter(|v| v.as_u64() != Some(0)) {
+                body["journalLimit"] = limit.clone();
+            }
+            body
+        }
         "promise.search" => serde_json::json!({
             "origin": origin,
             "state": data["state"],
@@ -1208,11 +1230,22 @@ pub fn build_response_data(kind: &str, corr_id: &str, body: &Json) -> Json {
         | "promise.settle"
         | "promise.register_callback"
         | "promise.register_listener" => {
-            let promise = body.get("promise").cloned();
-            match promise {
-                Some(p) => serde_json::json!({ "promise": normalize_promise(p) }),
-                None => serde_json::json!({}),
+            let mut data = serde_json::json!({});
+            if let Some(p) = body.get("promise") {
+                data["promise"] = normalize_promise(p.clone());
             }
+            if kind == "promise.get" {
+                if let Some(tail) = body.get("journalTail").or_else(|| body.get("journal_tail")) {
+                    data["journalTail"] = match tail {
+                        Json::Array(entries) => {
+                            Json::Array(entries.iter().cloned().map(normalize_promise).collect())
+                        }
+                        // Preserve malformed fields for the typed journal decoder.
+                        other => other.clone(),
+                    };
+                }
+            }
+            data
         }
 
         "promise.search" => {
@@ -1839,6 +1872,13 @@ mod tests {
         let body = build_http_body("promise.get", "test-origin", data);
         assert_eq!(body["origin"], "test-origin");
         assert_eq!(body["id"], "p-123");
+        assert!(body.get("journalLimit").is_none());
+        let batch = build_http_body(
+            "promise.get",
+            "test-origin",
+            serde_json::json!({"id": "root/0", "journalLimit": 32}),
+        );
+        assert_eq!(batch["journalLimit"], 32);
     }
 
     #[test]
@@ -2060,9 +2100,28 @@ mod tests {
         assert_eq!(env["head"]["corrId"], "corr-1");
         assert_eq!(env["head"]["status"], 200);
         assert_eq!(env["data"]["promise"]["id"], "p-1");
+        assert!(env["data"].get("journalTail").is_none());
         // empty data and headers should be normalized away
         assert!(env["data"]["promise"]["param"].get("data").is_none());
         assert!(env["data"]["promise"]["param"].get("headers").is_none());
+    }
+
+    #[test]
+    fn reconstruct_journal_tail_normalizes_each_promise_without_dropping_entries() {
+        let mut child = make_promise_body("root/10");
+        child["createdAt"] = Json::from("123");
+        let mut body = serde_json::json!({
+            "promise": make_promise_body("root/9"),
+            "journalTail": [child, null]
+        });
+        let data = build_response_data("promise.get", "c", &body);
+        assert_eq!(data["journalTail"][0], normalize_promise(child));
+        assert_eq!(data["journalTail"][0]["createdAt"], 123);
+        assert_eq!(data["journalTail"].as_array().unwrap().len(), 2);
+        assert!(data["journalTail"][1].is_null());
+        body["journalTail"] = Json::from("invalid");
+        let data = build_response_data("promise.get", "c", &body);
+        assert_eq!(data["journalTail"], "invalid");
     }
 
     #[test]

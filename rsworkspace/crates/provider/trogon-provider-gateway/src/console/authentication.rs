@@ -7,15 +7,14 @@ use axum::{
 use trogon_dashboard_auth::proxy::{ProxyIdentity, TrustedProxy};
 use trogon_identity_types::{PrincipalKind, SubjectPrincipal};
 
-use super::Sessions;
+use super::ConsoleIdentity;
+use super::constants::SESSION_HEADER;
 
 #[derive(Clone)]
 pub(super) enum Authenticator {
-    Direct(Sessions),
+    Direct(ConsoleIdentity),
     External(TrustedProxy),
 }
-
-const SESSION_HEADER: &str = "trogonai-session";
 
 pub(super) fn mismatch_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
@@ -52,7 +51,7 @@ pub(super) struct Authenticated<'a> {
 }
 
 enum Proof<'a> {
-    Direct(&'a Sessions, &'a HeaderMap),
+    Direct(&'a ConsoleIdentity, &'a HeaderMap),
     External(Box<ProxyIdentity>),
 }
 
