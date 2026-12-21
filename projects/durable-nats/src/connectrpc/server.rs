@@ -233,12 +233,12 @@ impl PromiseService for PromiseServiceImpl {
                 "origin required".to_owned(),
             ));
         }
-        let raw = make_req(
-            "promise.get",
-            &req.origin,
-            serde_json::json!({ "id": req.id }),
-        )
-        .map_err(|e| ConnectError::new(ErrorCode::InvalidArgument, e.to_string()))?;
+        let mut data = serde_json::json!({ "id": req.id });
+        if req.journal_limit != 0 {
+            data["journalLimit"] = req.journal_limit.into();
+        }
+        let raw = make_req("promise.get", &req.origin, data)
+            .map_err(|e| ConnectError::new(ErrorCode::InvalidArgument, e.to_string()))?;
         let resp = cas_dispatch(&self.state, &req.origin, &raw).await?;
         let status = extract_status(&resp);
         if status != 200 {
@@ -247,15 +247,13 @@ impl PromiseService for PromiseServiceImpl {
                 &extract_error_message(&resp, "promise.get failed"),
             ));
         }
-        let promise_json: Option<serde_json::Value> = extract_data(&resp, "promise");
-        let promise = promise_json.and_then(|v| {
-            let sp: crate::store::StoredPromise = serde_json::from_value(v).ok()?;
-            Some(stored_promise_to_proto(&sp))
-        });
-        Response::ok(PromiseServiceGetResponse {
-            promise: buffa::MessageField::from(promise),
-            ..Default::default()
-        })
+        let reply = super::bridge::promise_get_response(&resp).map_err(|_| {
+            ConnectError::new(
+                ErrorCode::Internal,
+                "invalid promise.get response".to_owned(),
+            )
+        })?;
+        Response::ok(reply)
     }
 
     async fn create<'a>(
@@ -1852,7 +1850,34 @@ pub fn build_router(config: ConnectState) -> axum::Router {
     .register(connect_router);
     let connect_router = Arc::new(WorkerServiceImpl { state }).register(connect_router);
 
-    axum::Router::new().fallback_service(connect_router.into_axum_service())
+    axum::Router::new()
+        .fallback_service(connect_router.into_axum_service())
+        .layer(axum::middleware::from_fn(trace_request))
+}
+
+fn trace_request(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> impl std::future::Future<Output = axum::response::Response> + Send {
+    let header = |name: &'static str| {
+        let mut values = request.headers().get_all(name).iter();
+        let value = values.next()?;
+        values.next().is_none().then(|| value.clone())
+    };
+    let parent = header("traceparent");
+    let state = header("tracestate");
+    durable_nats_tracing::server(
+        "connect",
+        parent.as_ref().and_then(|v| v.to_str().ok()),
+        state.as_ref().and_then(|v| v.to_str().ok()),
+        async move {
+            let response = next.run(request).await;
+            if response.status().is_server_error() {
+                durable_nats_tracing::error();
+            }
+            response
+        },
+    )
 }
 
 // ---- WorkerService implementation ----
