@@ -1516,6 +1516,7 @@ dependencies = [
  "buffa",
  "clap",
  "connectrpc",
+ "futures-util",
  "hex",
  "humantime",
  "opentelemetry",
@@ -15414,6 +15415,18 @@ dependencies = [
  "tracing-subscriber",
  "trogon-semconv",
  "uuid",
+]
+
+[[package]]
+name = "trogon-team"
+version = "0.1.0"
+dependencies = [
+ "buffa",
+ "thiserror 2.0.21",
+ "tokio",
+ "trogon-decider",
+ "trogon-decider-runtime",
+ "trogonai-proto",
 ]
 
 [[package]]

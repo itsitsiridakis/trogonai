@@ -120,6 +120,19 @@ origin sizes. A pending marker remains in the tail for retry. Live recovery
 trusts the saved prefix and checks the tail. Offline replay checks the whole
 history. Ordinary registrations still load every child.
 
+The Rust worker requests up to 32 consecutive children per `promise.get`
+on both NATS and Connect. The engine reads them from one origin state and
+stops at the first gap. It limits the engine response to 128 KiB when
+adding children. A larger first child still uses the ordinary single read.
+The worker keeps reading from the next position until it gets a 404, so
+short pages and engines that return one child at a time are safe.
+
+For workflows like the 200-call counter, start with a checkpoint every
+50 settled effects if recovery latency matters. The counter saves progress
+at 50, 100 and 150, leaving 50 effects to replay after the last marker.
+Keep checkpoints disabled if the guest cannot reconstruct its state.
+Batch reads work in either case.
+
 ### Measure recovery locally
 
 [Build the engine and Rust components](#build-and-test-the-rust-component)
@@ -143,11 +156,35 @@ For a paired comparison, build the baseline and changed engine with
 Build the worker example once with
 `cargo build --release --locked --example checkpoint_latency` in
 `runtimes/wasm-worker`. Run
-`DURABLE_NATS_BIN="$engine" target/release/examples/checkpoint_latency 1 "$round"`
+`DURABLE_NATS_E2E_BINARY="$engine" target/release/examples/checkpoint_latency 1 "$round"`
 from that directory with each engine's absolute path. The optional second
 argument selects the starting round. Use rounds 0, 1 and 2, running the
 baseline first in even rounds and the changed engine first in odd rounds.
 Each pair uses the same transport and checkpoint order.
+
+#### Choosing a checkpoint interval with batch reads
+
+The Rust counter ran on a shared macOS host with a local JetStream broker,
+one partition, two Tokio threads and tracing disabled. The release workers
+used the same batch-capable engine. The sequential worker requested one
+entry at a time. The other requested up to 32. Each pair used the same
+checkpoint order, alternating which worker ran first across six rounds.
+
+| Transport | Checkpoint interval | Sequential median recovery (ms) | Batched median recovery (ms) |
+|---|---|---:|---:|
+| NATS | Off | 335.4 | 26.4 |
+| NATS | 50 | 89.2 | 22.6 |
+| NATS | 100 | 181.9 | 30.1 |
+| Connect | Off | 317.8 | 23.7 |
+| Connect | 50 | 85.5 | 16.0 |
+| Connect | 100 | 164.3 | 22.7 |
+
+Batching reduced recovery time in every matched trial. The 50-effect
+interval had the lowest median recovery time on both transports. It also
+adds marker writes during normal execution. Measure both phases with
+representative state sizes and concurrency before setting a latency budget.
+
+#### Earlier counter measurements
 
 The following release and debug measurements used the earlier handwritten
 WebAssembly counter. Rerun both engines with the same Rust component for
@@ -403,7 +440,7 @@ Child runs (`child_runs_test`, in-process): for `rpc`, a first run that journals
 Against a real server, over both NATS and Connect-RPC, `live_child_runs_test` proves two workers in one group, where the guest worker does not register the called functions: a guest `rpc` delivered to the second worker, an `rpc` to a locally registered function that runs inline without a target, an `rpc` with several arguments, a detached start run by the second worker, a detached start of a locally registered function delivered and run, a detached handle awaited with no manual settle, and an external promise that a `PromiseClient` resolves and another that it rejects.
 
 The live tests use Docker by default and require a built server (`cargo build`
-in `projects/durable-nats`, or `DURABLE_NATS_BIN` pointing at a binary). They are
+in `projects/durable-nats`, or `DURABLE_NATS_E2E_BINARY` pointing at a binary). They are
 skipped by default. From `runtimes/wasm-worker`:
 
 ```sh
